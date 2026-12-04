@@ -20,11 +20,13 @@ When the context passes 500k tokens, a toast appears and a band shows up above t
 
 If the session used Playwright or Chrome DevTools tools, the default instructions also say to drop snapshots, console logs and screenshots. If you already had a draft in the prompt, it is set aside and comes back after the compact.
 
+Both buttons also end the instructions with the exact names the compact must not lose: branches, PR numbers, plan and SQL files, hold states such as 硬停, and issue numbers like `#4821`, each seen at least twice in the last 150 messages. For example: `Must keep: feature/import-level, PR#72, #4821`. Up to eight are listed, most recent first, and any the instructions already mention are left out. Measured on 140 compacts, a name the instructions listed made it into the summary 94% of the time; a name they left out, about two times in three.
+
 The status line shows the current context and a sparkline of the last 12 readings, for example `ctx 520k/1000k ▂▃▄▅`.
 
 #### Idle check
 
-If you have been away for 60 minutes or more and the context is at least 200k tokens, the first message you send is held and put back in the prompt. The band then offers Compact, Tailored, Clear or Dismiss. Press Enter again to send the message as it is. Each session is held once per idle stretch.
+If you have been away for 60 minutes or more and the context is at least 200k tokens, the first message you send is held and put back in the prompt. The band then offers Compact, Tailored, Clear or Dismiss. Press Enter again to send the message as it is. Each session is held once per idle stretch. If Claude Code compacted the conversation while you were away, the message goes through.
 
 #### Subagent models
 

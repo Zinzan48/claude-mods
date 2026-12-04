@@ -1,6 +1,6 @@
 {
   "name": "context-budget",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "description": "Compact reminders as the context grows, a check before resuming a large session after the prompt cache expires, and per-type models with a minimum effort for subagents.",
   "author": {
     "name": "Zinzan",

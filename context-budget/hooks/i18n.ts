@@ -27,6 +27,8 @@ export type Messages = {
   baseInstructions: string
   browserInstructions: string
   forkPrompt: string
+  anchorsLead: string
+  anchorsSep: string
 }
 
 // Matches the free-form `language` setting ("Chinese (Traditional, Taiwan)", "zh-TW", "中文", ...).
@@ -68,6 +70,8 @@ export const MESSAGES: Readonly<Record<Locale, Messages>> = {
       'Browser: drop snapshots, console logs, screenshots and DOM details. Keep only selectors that work, verification results and code logic still to handle.',
     forkPrompt:
       'Write keep-instructions for the next /compact: English, one line, at most 60 words, no preamble. List what the rest of the work has to keep (task goal, open items, decisions, file paths) and the noise that can go. Output only the instructions.',
+    anchorsLead: 'Must keep: ',
+    anchorsSep: ', ',
   },
   'zh-TW': {
     commandDescription: '顯示 context-budget 的讀數與紀錄；加 compact／tailor 把 /compact 指令帶進輸入框',
@@ -100,5 +104,7 @@ export const MESSAGES: Readonly<Record<Locale, Messages>> = {
       '瀏覽器：丟棄 snapshot、console log、截圖與 DOM 細節，只保留可用的 selector、驗證結論與待處理的程式邏輯。',
     forkPrompt:
       '請替接下來的 /compact 寫一段保留指示：繁體中文、單行、120 字以內、不要前言。列出接下來工作一定要保留的重點（任務目標、待辦、做過的決定、檔案路徑），以及可以丟棄的雜訊。只輸出指示本身。',
+    anchorsLead: '必留：',
+    anchorsSep: '、',
   },
 }
