@@ -15,11 +15,14 @@ type World = {
   toasts: string[]
   usedTools: string[]
   statuses: (string | undefined)[]
+  /** Text of earlier messages, oldest first, where the anchors come from. */
+  texts: string[]
+  toolCalls: { tool: string; input: Record<string, unknown> }[]
 }
 
-function seat(on: On, world: World) {
+function seat(on: On, world: World, stored?: Readonly<Record<string, unknown>>) {
   const clock = mock.clock(on, { now: 10_000_000 })
-  mock.store(on)
+  mock.store(on, stored)
   on('session.usage', () => ({
     value: { startedAt: 0, context: { tokens: world.tokens, window: 1_000_000 }, rateLimits: [] },
   }))
@@ -27,10 +30,14 @@ function seat(on: On, world: World) {
   on('settings.read', () => ({ value: world.language === null ? {} : { language: world.language } }))
   on('session.messages', () => ({
     value: [
+      ...world.texts.map(text => ({ role: 'user' as const, text, toolUses: [] })),
       {
         role: 'assistant' as const,
         text: '',
-        toolUses: world.usedTools.map((tool, index) => ({ tool_use_id: `t${index}`, tool, input: {} })),
+        toolUses: [
+          ...world.usedTools.map((tool, index) => ({ tool_use_id: `t${index}`, tool, input: {} })),
+          ...world.toolCalls.map((call, index) => ({ tool_use_id: `c${index}`, ...call })),
+        ],
       },
     ],
   }))
@@ -80,6 +87,28 @@ async function status($: Engine, args = ''): Promise<string> {
   return text ?? ''
 }
 
+// Stands in for the engine's /compact, after which usage() has no size until the next response.
+function compactCommand(on: On, world: World, during: () => Promise<void> = async () => {}) {
+  on('command.run', { command: 'compact' }, async ($, e) => {
+    world.compactInstructions.push(e.args)
+    await during()
+    world.tokens = undefined
+    return { text: 'Compacted' }
+  })
+}
+
+// Sends /compact the way the composer does: the prompt empties, then the command runs.
+async function sendCompact($: Engine, world: World, command: string) {
+  await $.prompt.submit(typed(command))
+  world.box = ''
+  return $.command.run({
+    command: 'compact',
+    args: command.slice('/compact'.length).trim(),
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 120 },
+  })
+}
+
 function spawn($: Engine, subagentType: string, model?: string) {
   return $.agent.spawn({
     tool_use_id: `tool-${subagentType}-${model ?? 'none'}`,
@@ -114,17 +143,17 @@ async function step($: Engine, sent: readonly (string | number | undefined)[], a
   return sent.at(-1)
 }
 
-const summary = [{ role: 'assistant' as const, text: 'summary', toolUses: [] }]
-const manualCompact = { trigger: 'manual' as const, messages: summary }
-
 const BAND_PROPS = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 4,
   bodyColumns: 120,
   scroll: { offset: 0, bodyRows: 4 },
   view: {},
 }
+
+const FORK_USAGE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
 const typed = (text: string) => ({ text, origin: { kind: 'composer' as const }, wait: false })
 
@@ -137,6 +166,8 @@ const newWorld = (language: string | null = 'Chinese (Traditional, Taiwan)'): Wo
   toasts: [],
   usedTools: [],
   statuses: [],
+  texts: [],
+  toolCalls: [],
 })
 
 describe('register', () => {
@@ -172,48 +203,32 @@ describe('register', () => {
     expect(await status($)).toContain('下一個提醒門檻：500k')
   })
 
-  test('after a compact, tokensAfter updates the status line and the idle check', async ($, on) => {
+  test('a compact clears the reading until the next turn and the idle check lets the message through', async ($, on) => {
     const world = newWorld()
     const clock = seat(on, world)
-    on('session.compact', () => ({ messages: summary, tokensBefore: 700_000, tokensAfter: 40_000 }))
+    compactCommand(on, world)
 
     await completeTurn($, world, 700_000)
     expect(world.statuses.at(-1)).toContain('ctx 700k/1000k')
 
-    // usage() reports 700k until the next turn; the status line must not stay there.
-    await $.session.compact(manualCompact)
-    expect(world.statuses.at(-1)).toContain('ctx 40k/1000k')
+    await sendCompact($, world, '/compact')
+    expect(world.statuses.at(-1)).toContain('下一回合更新')
     const after = await status($)
-    expect(after).toContain('context：40k')
+    expect(after).toContain('尚無讀數')
     expect(after).toContain('下一個提醒門檻：500k')
 
     await clock.advance(90 * MINUTE)
     const sent = await $.prompt.submit(typed('回來繼續'))
     expect(sent.drop).toBeUndefined()
-  })
 
-  test('a compact with no size clears the reading and the idle check lets the message through', async ($, on) => {
-    const world = newWorld()
-    const clock = seat(on, world)
-    on('session.compact', () => ({ messages: summary }))
-
-    await completeTurn($, world, 700_000)
-    await $.session.compact(manualCompact)
-    expect(world.statuses.at(-1)).toContain('下一回合更新')
-    expect(await status($)).toContain('尚無讀數')
-
-    await clock.advance(90 * MINUTE)
-    const sent = await $.prompt.submit(typed('回來繼續'))
-    expect(sent.drop).toBeUndefined()
+    await completeTurn($, world, 40_000)
+    expect(world.statuses.at(-1)).toContain('ctx 40k/1000k')
   })
 
   test('band Compact fills the default command; the status line updates once the compact runs', async ($, on) => {
     const world = newWorld()
     seat(on, world)
-    on('session.compact', ($, e) => {
-      world.compactInstructions.push(e.instructions ?? '')
-      return { messages: summary, tokensBefore: 520_000, tokensAfter: 30_000 }
-    })
+    compactCommand(on, world)
 
     await completeTurn($, world, 520_000)
     const ui = await $.ui.mount({
@@ -227,12 +242,10 @@ describe('register', () => {
     expect(world.box.startsWith('/compact 保留：')).toBe(true)
     expect(world.compactInstructions).toEqual([])
 
-    const command = world.box
-    await $.prompt.submit(typed(command))
-    world.box = ''
-    await $.session.compact({ ...manualCompact, instructions: command.slice('/compact '.length) })
-    expect(world.statuses.at(-1)).toContain('ctx 30k/1000k')
-    expect(await status($)).toContain('manual, 30k')
+    await sendCompact($, world, world.box)
+    expect(world.compactInstructions[0]?.startsWith('保留：')).toBe(true)
+    expect(world.statuses.at(-1)).toContain('下一回合更新')
+    expect(await status($)).toContain('manual, size unknown')
   })
 
   test('after 90 idle minutes at 600k, the first send is held and put back; the second goes through', async ($, on) => {
@@ -244,7 +257,8 @@ describe('register', () => {
 
     const first = await $.prompt.submit(typed('繼續剛才的修改'))
     expect(first.drop).toContain('閒置 90 分鐘')
-    expect(world.filled).toEqual(['繼續剛才的修改'])
+    // The engine puts a dropped prompt back in the box; the mod filling it too left two copies.
+    expect(world.filled).toEqual([])
 
     const second = await $.prompt.submit(typed('繼續剛才的修改'))
     expect(second.drop).toBeUndefined()
@@ -254,12 +268,14 @@ describe('register', () => {
   test('idle band Compact sets the held message aside and restores it after the manual compact', async ($, on) => {
     const world = newWorld()
     const clock = seat(on, world)
-    on('session.compact', () => ({ messages: summary, tokensBefore: 600_000, tokensAfter: 40_000 }))
+    compactCommand(on, world)
 
     await completeTurn($, world, 600_000)
     await clock.advance(90 * MINUTE)
-    await $.prompt.submit(typed('繼續剛才的修改'))
-    expect(world.box).toBe('繼續剛才的修改')
+    const held = await $.prompt.submit(typed('繼續剛才的修改'))
+    expect(held.drop).toBeDefined()
+    // Stands in for the engine putting the dropped prompt back in the box.
+    world.box = '繼續剛才的修改'
 
     const ui = await $.ui.mount({
       plugin: 'context-budget',
@@ -272,18 +288,14 @@ describe('register', () => {
     await ui.press({ key: 'compact' })
     expect(world.box.startsWith('/compact 保留：')).toBe(true)
 
-    // The user sends /compact: the prompt empties, then the compact runs.
-    const command = world.box
-    await $.prompt.submit(typed(command))
-    world.box = ''
-    await $.session.compact({ ...manualCompact, instructions: command.slice('/compact '.length) })
+    await sendCompact($, world, world.box)
     expect(world.box).toBe('繼續剛才的修改')
   })
 
   test('sending something else instead of the filled /compact drops the stashed draft', async ($, on) => {
     const world = newWorld()
     seat(on, world)
-    on('session.compact', () => ({ messages: summary, tokensBefore: 600_000, tokensAfter: 40_000 }))
+    compactCommand(on, world)
 
     await completeTurn($, world, 520_000)
     world.box = '寫到一半的草稿'
@@ -296,8 +308,95 @@ describe('register', () => {
     await ui.press({ key: 'compact' })
     await $.prompt.submit(typed('算了，先做別的'))
     world.box = ''
-    await $.session.compact(manualCompact)
+    await sendCompact($, world, '/compact')
     expect(world.box).toBe('')
+  })
+
+  test('Tailored sets the draft aside and puts it back as it was once /compact has run', async ($, on) => {
+    const world = newWorld()
+    seat(on, world)
+    compactCommand(on, world)
+    const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    on('model.fork', () => ({ value: { isAnswered: true as const, text: '保留：登入流程的修正', usage } }))
+
+    for (const surface of ['terminal', 'desktop'] as const) {
+      await completeTurn($, world, 520_000)
+      world.box = '幫我把 README 也改一下\n第二行'
+      const ui = await $.ui.mount({ plugin: 'context-budget', surface, component: 'AbovePrompt', props: BAND_PROPS })
+      await ui.press({ key: 'tailor' })
+      expect(world.box).toBe('/compact 保留：登入流程的修正')
+
+      await sendCompact($, world, world.box)
+      expect(world.box).toBe('幫我把 README 也改一下\n第二行')
+    }
+  })
+
+  test('the draft survives a message sent and text typed while /compact runs', async ($, on) => {
+    const world = newWorld()
+    seat(on, world)
+    let started = () => {}
+    let finish = () => {}
+    const isRunning = new Promise<void>(resolve => {
+      started = () => resolve()
+    })
+    compactCommand(on, world, () => {
+      started()
+      return new Promise<void>(resolve => {
+        finish = () => resolve()
+      })
+    })
+
+    await completeTurn($, world, 520_000)
+    world.box = '寫到一半的草稿'
+    const ui = await $.ui.mount({ plugin: 'context-budget', surface: 'terminal', component: 'AbovePrompt', props: BAND_PROPS })
+    await ui.press({ key: 'compact' })
+    const compacting = sendCompact($, world, world.box)
+    await isRunning
+    await $.prompt.submit(typed('順便問一下'))
+    world.box = '還沒送出的字'
+    finish()
+    await compacting
+    expect(world.box).toBe('寫到一半的草稿\n還沒送出的字')
+  })
+
+  test('a /compact that fails still puts the draft back and keeps the budget', async ($, on) => {
+    const world = newWorld()
+    seat(on, world)
+    compactCommand(on, world, async () => {
+      throw new Error('Not enough messages to compact.')
+    })
+
+    await completeTurn($, world, 520_000)
+    world.box = '寫到一半的草稿'
+    const ui = await $.ui.mount({ plugin: 'context-budget', surface: 'terminal', component: 'AbovePrompt', props: BAND_PROPS })
+    await ui.press({ key: 'compact' })
+    await sendCompact($, world, world.box).catch(() => undefined)
+    expect(world.box).toBe('寫到一半的草稿')
+    expect(await status($)).toContain('下一個提醒門檻：650k')
+  })
+
+  test('a message after an idle compaction goes through and resets the budget', async ($, on) => {
+    const world = newWorld()
+    const clock = seat(on, world)
+
+    await completeTurn($, world, 600_000)
+    // Stands in for the engine compacting the idle conversation, which no hook of the mod sees.
+    world.tokens = undefined
+    await clock.advance(90 * MINUTE)
+    const sent = await $.prompt.submit(typed('繼續剛才的修改'))
+    expect(sent.drop).toBeUndefined()
+    const report = await status($)
+    expect(report).toContain('下一個提醒門檻：500k')
+    expect(report).toContain('compacted seen at prompt')
+  })
+
+  test('a resumed session is still held after a long break', async ($, on) => {
+    const world = newWorld()
+    const clock = seat(on, world, { 'last:session-1': { at: 10_000_000, tokens: 600_000 } })
+
+    await clock.advance(90 * MINUTE)
+    const sent = await $.prompt.submit(typed('繼續剛才的修改'))
+    expect(sent.drop).toContain('閒置 90 分鐘')
   })
 
   test('slash commands, short idles and small contexts are not held', async ($, on) => {
@@ -325,10 +424,7 @@ describe('register', () => {
     const world = newWorld()
     world.usedTools.push('mcp__plugin_playwright_playwright__browser_click')
     seat(on, world)
-    on('session.compact', ($, e) => {
-      world.compactInstructions.push(e.instructions ?? '')
-      return { messages: [] }
-    })
+    compactCommand(on, world)
 
     for (const surface of ['terminal', 'desktop'] as const) {
       const band = () =>
@@ -373,6 +469,61 @@ describe('register', () => {
 
     expect(await status($, 'nope')).toContain('用法')
     expect(await status($)).toContain('下一個提醒門檻：500k')
+  })
+
+  test('Compact and Tailored name the anchors the instructions leave out, most recent first', async ($, on) => {
+    const world = newWorld()
+    seat(on, world)
+    on('model.fork', () => ({
+      value: { isAnswered: true as const, text: '保留：PR #72 待上線', usage: FORK_USAGE },
+    }))
+    world.texts = ['分支 feature/import-level，PR #72', 'feature/import-level 上的 PR#72 待上線', '#4821 要回填', '#4821 回填完']
+
+    for (const surface of ['terminal', 'desktop'] as const) {
+      await completeTurn($, world, 520_000)
+      world.box = ''
+      const ui = await $.ui.mount({ plugin: 'context-budget', surface, component: 'AbovePrompt', props: BAND_PROPS })
+      await ui.press({ key: 'compact' })
+      expect(world.box.startsWith('/compact 保留：目前任務目標')).toBe(true)
+      expect(world.box.endsWith(' 必留：#4821、feature/import-level、PR#72')).toBe(true)
+
+      world.box = ''
+      await ui.press({ key: 'tailor' })
+      // PR #72 is already in what the fork wrote, so only the other two are added.
+      expect(world.box).toBe('/compact 保留：PR #72 待上線 必留：#4821、feature/import-level')
+    }
+    expect(await status($)).toContain('anchors 3: redmine,branch,pr')
+  })
+
+  test('a failed fork falls back to the default instructions and still names the anchors', async ($, on) => {
+    const world = newWorld()
+    seat(on, world)
+    on('model.fork', () => ({ value: { isAnswered: false as const, reason: 'nothing-to-fork' as const } }))
+    world.toolCalls = [{ tool: 'Write', input: { file_path: 'C:\\Users\\me\\.claude\\plans\\quiet-amber-fox.md' } }]
+
+    await completeTurn($, world, 120_000)
+    await status($, 'tailor')
+    expect(world.box.startsWith('/compact 保留：目前任務目標')).toBe(true)
+    expect(world.box.endsWith(' 必留：quiet-amber-fox.md')).toBe(true)
+  })
+
+  test('with no anchor seen twice the instructions go in unchanged', async ($, on) => {
+    const world = newWorld()
+    seat(on, world)
+    world.texts = ['fix/once 只出現一次']
+    await completeTurn($, world, 120_000)
+    await status($, 'compact')
+    expect(world.box).not.toContain('必留')
+    expect(await status($)).not.toContain('anchors')
+  })
+
+  test('the English lead and separator name the anchors', async ($, on) => {
+    const world = newWorld(null)
+    seat(on, world)
+    world.texts = ['on hotfix/login, PR 9', 'hotfix/login and PR#9 still open']
+    await completeTurn($, world, 120_000)
+    await status($, 'compact')
+    expect(world.box.endsWith(' Must keep: hotfix/login, PR#9')).toBe(true)
   })
 
   test('subagents spawned without a model get their tier: Explore haiku, claude-code-guide sonnet, Plan opus', async ($, on) => {

@@ -41,14 +41,14 @@ Trying a change in a live session: when this folder is added as a directory mark
 
 ## Architecture
 
-Everything is in `context-budget/hooks/register.tsx`, plus `hooks/i18n.ts` for strings and `types/index.d.ts` for the `$.state` contract.
+Everything is in `context-budget/hooks/register.tsx`, plus `hooks/i18n.ts` for strings, `hooks/anchors.ts` for compact anchors (pure functions, no `$`) and `types/index.d.ts` for the `$.state` contract.
 
 `register(on, options)` turns the userConfig values into a module-level `config` (`readConfig`, falling back to defaults on anything malformed), then registers these hooks:
 
 - `turn.complete` (main session only, `e.agentId === undefined`): `takeReading` stores the context size in the `reading`/`history` atoms and in `$.store` as `last:<sessionId>`. A drop below 60% of the previous reading means a compact or clear happened and resets the threshold. Crossing `nextThreshold` sets the `alert` atom and toasts.
-- `ui.render` on `AbovePrompt`: draws the band from `alert` (threshold or idle kind). The Compact and Tailored buttons call `fillCompact`, which puts `/compact <instructions>` into the prompt and stashes any existing draft in `stashedDraft`. The mod never compacts on its own.
-- `prompt.submit`: the idle check. It only considers messages typed in the composer while no turn is running, skips slash commands and attachments, and compares against `last:<sessionId>`. When it holds a message it returns `{ drop }`, refills the prompt, and writes `ack:<sessionId>` so the same idle stretch is only held once.
-- `session.compact`: after `next(e)`, ignores skipped, `precompute` and subagent compactions, resets the budget, records `tokensAfter` as the new reading, and after a manual compact restores the stashed draft.
+- `ui.render` on `AbovePrompt`: draws the band from `alert` (threshold or idle kind). The Compact and Tailored buttons call `fillCompact`, which puts `/compact <instructions>` into the prompt and stashes any existing draft in `stashedDraft`. The mod never compacts on its own. Every fill goes through `withAnchors` first: `pickAnchors` (`hooks/anchors.ts`) reads `$.session.messages({ last: 150 })`, keeps names seen at least twice (branches, PRs, plan/SQL files, hold states, issue numbers; a Write/Edit path counts twice; tool results are not read), drops those the instructions already contain, and the rest is appended as `必留：…` / `Must keep: …` with an `anchors` log entry. Named anchors survived compaction 94% of the time against 64-67% unnamed (140 compacts measured), which is why this is code and not left to the fork's instructions.
+- `prompt.submit`: the idle check. It only considers messages typed in the composer while no turn is running, skips slash commands and attachments, and compares against `last:<sessionId>`. A reading taken this session that `usage()` has since lost means the conversation was compacted while idle, so the message goes through and the budget resets. When it holds a message it returns `{ drop }`, which puts the text back in the prompt, and writes `ack:<sessionId>` so the same idle stretch is only held once.
+- `command.run` for `compact` (the built-in `/compact`): after `next(e)`, resets the budget and drops the old reading until the next `turn.complete`. A `finally` restores the stashed draft, so a failed compact gives it back too. While it runs, the module-level `isCompacting` keeps `prompt.submit` from discarding the stash. Auto compactions are caught by the 60% drop in `turn.complete`.
 - `agent.spawn`: sets `model` from `config.agentModels` when the call names none (forks are left alone).
 - `turn.step` (streaming hook, `async function*`): raises subagent effort to `config.effortFloor`; logs only each agent's first step (module-level `seenAgents`).
 - `command.run` for `/context-budget`: report, or `compact` / `tailor` to fill the prompt.
@@ -57,11 +57,12 @@ State lives in two places. `$.state` atoms are per session and declared in `type
 
 ## Gotchas found the hard way
 
-- A mod's own `$.session.compact()` call does not go through the `session.compact` hook. That is why the buttons fill `/compact` into the prompt for the user to send instead of compacting directly.
-- `$.session.usage().context.tokens` is the input size of the previous response, so it still shows the pre-compact size until the next turn. Use `tokensAfter` from the compact result.
-- `classic.UserPromptSubmit` is not delivered to mods (seen on 2.1.288), so a mod cannot filter what settings-file `UserPromptSubmit` hooks receive.
+- Where the built-in guard `cc-plugin-sec-default` loads (managed settings, or a Team or Enterprise `/login`), it runs first and sends these events past every user mod with `next.to(e, 'append')`: `session.compact`, `classic.*`, `settings.read`, `prompt.section`, `prompt.context`, `prompt.attachment`, `prompt.compose`, `skill.prompt`, `attribution.text`, and `session.append` for its `attachment`, `hook-context` and `compaction` doors (`mods/sec-default/hooks/register.ts` in anthropics/claude-code). A hook on one of them never runs there, and Claude Code reports it as skipped. That is why `/compact` is followed through `command.run`.
+- The buttons fill `/compact` into the prompt instead of calling `$.session.compact()`, so the user can read and edit the instructions before sending.
+- `$.session.usage().context.tokens` is the input size of the previous response. The 2.1.309 declarations say it is absent after a compact until the next response; 2.1.288 was seen still showing the pre-compact size. The `compacted manual, …` log entry shows which one a build gives.
+- `classic.UserPromptSubmit` is not delivered to mods (seen on 2.1.288; the guard above sends `classic.*` past them), so a mod cannot filter what settings-file `UserPromptSubmit` hooks receive.
 - userConfig fields are strict objects: an unknown key makes the plugin fail to load. Keep the defaults in `plugin.json` and in `readConfig` identical.
-- `claude plugin validate` lists `session.compact`, `prompt.submit` and `agent.spawn` as gating hooks without `.catch`. That is informational: if one throws it is skipped and the engine's behavior continues.
+- `claude plugin validate` lists `command.run{command=compact}`, `prompt.submit` and `agent.spawn` as gating hooks without `.catch`. That is informational: if one throws it is skipped and the engine's behavior continues.
 
 ## Strings and languages
 
